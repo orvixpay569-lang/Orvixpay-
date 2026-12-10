@@ -19,6 +19,7 @@ interface Session extends WaState {
   stopped: boolean;
   pairRequested: boolean;
   flush?: () => Promise<void>;
+  acks: Map<string, number>;
 }
 
 const AUTH_ROOT = path.resolve(process.env.WA_AUTH_DIR || path.join(process.cwd(), 'data', 'wa-auth'));
@@ -195,7 +196,7 @@ export async function startWa(id: string, opts: { mode: WaMode; phone?: string; 
   try { version = (await B.fetchLatestBaileysVersion()).version; } catch {}
   const s: Session = {
     sock: null, ready: false, qr: null, pairingCode: null, phone: '', error: '',
-    mode: opts.mode, wantPhone: digits(opts.phone || ''), stopped: false, pairRequested: false, flush: auth.flush,
+    mode: opts.mode, wantPhone: digits(opts.phone || ''), stopped: false, pairRequested: false, flush: auth.flush, acks: new Map(),
   };
   sessions.set(id, s);
   const sock = B.make({
@@ -209,6 +210,17 @@ export async function startWa(id: string, opts: { mode: WaMode; phone?: string; 
   });
   s.sock = sock;
   sock.ev.on('creds.update', auth.saveCreds);
+  sock.ev.on('messages.update', (updates: any[]) => {
+    for (const u of updates || []) {
+      const mid = u?.key?.id;
+      const st = u?.update?.status;
+      if (mid && typeof st === 'number') {
+        s.acks.set(mid, st);
+        console.log('[wa] msg', mid, 'status', st);
+        if (s.acks.size > 500) s.acks.delete(s.acks.keys().next().value as string);
+      }
+    }
+  });
 
   const requestPair = async () => {
     if (s.stopped || s.pairRequested || auth.state.creds.registered || s.mode !== 'pair' || !s.wantPhone) return;
@@ -256,7 +268,7 @@ export async function startWa(id: string, opts: { mode: WaMode; phone?: string; 
   });
 }
 
-export async function waSend(id: string, to: string, text: string) {
+export async function waSend(id: string, to: string, text: string): Promise<{ status: number | undefined; jid: string }> {
   const s = sessions.get(id);
   if (!s || !s.ready) throw new Error('WhatsApp provider is offline');
   const num = digits(to);
@@ -271,24 +283,37 @@ export async function waSend(id: string, to: string, text: string) {
     if (String(e?.message || '').includes('not registered')) throw e;
   }
   const plain = `${num}@s.whatsapp.net`;
+  let sent: any;
   try {
-    await s.sock.sendMessage(jid, { text });
+    sent = await s.sock.sendMessage(jid, { text });
   } catch (e: any) {
     const m = String(e?.message || e);
     if (m.includes('bad-request') && jid !== plain) {
       try {
-        await s.sock.sendMessage(plain, { text });
-        return;
+        sent = await s.sock.sendMessage(plain, { text });
+        jid = plain;
       } catch {
         /* fall through */
       }
     }
-    throw new Error(
-      m.includes('bad-request')
-        ? 'WhatsApp rejected the message (bad-request). Make sure the receiver is not the same number as the sender, then remove and re-link the provider.'
-        : m
-    );
+    if (!sent) {
+      throw new Error(
+        m.includes('bad-request')
+          ? 'WhatsApp rejected the message (bad-request). Make sure the receiver is not the same number as the sender, then remove and re-link the provider.'
+          : m
+      );
+    }
   }
+  const mid: string | undefined = sent?.key?.id;
+  console.log('[wa] sent', mid, 'to', jid);
+  let status: number | undefined;
+  for (let i = 0; i < 14 && mid; i++) {
+    status = s.acks.get(mid);
+    if (status === 0) throw new Error('WhatsApp could not deliver this message (error ack). Check the receiver number or re-link the provider.');
+    if (status !== undefined && status >= 2) break;
+    await sleep(500);
+  }
+  return { status, jid };
 }
 
 export async function waWaitReady(ids: string[], timeoutMs = 20000) {
